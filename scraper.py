@@ -28,7 +28,7 @@ def _fetch(url: str, retries: int = config.MAX_RETRIES) -> str:
         logger.warning("curl_cffi not available, falling back to httpx")
         return _fetch_httpx(url, retries)
 
-    impersonates = ["chrome124", "chrome123", "chrome120", "firefox126", "edge101"]
+    impersonates = ["chrome124", "chrome123", "chrome120", "edge101"]
     last_error = None
 
     for attempt in range(1, retries + 1):
