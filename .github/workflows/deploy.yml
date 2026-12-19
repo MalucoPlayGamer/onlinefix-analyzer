@@ -45,6 +45,9 @@ jobs:
       - name: Sync games (FreeTP)
         run: python main.py freetp || echo "FreeTP sync skipped (site blocked or down)"
 
+      - name: Validate Steam data
+        run: python main.py validate -n 150
+
       - name: Fetch Steam data
         run: python main.py steamdb
 

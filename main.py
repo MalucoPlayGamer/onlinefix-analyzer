@@ -11,7 +11,7 @@ from pathlib import Path
 
 from database import init_db, get_all_games, count_games, count_with_steam, get_state, get_state_int, get_connection
 from scraper import sync
-from steam_lookup import sync_steamdb
+from steam_lookup import sync_steamdb, validate_steamdb
 from freetp_scraper import sync_freetp
 from megalist_import import sync_megalist
 import config
@@ -85,6 +85,16 @@ def cmd_steamdb(args):
     init_db()
     enriched = sync_steamdb(limit=args.limit, refresh=args.refresh, purge=args.purge)
     print(f"Enriched {enriched} games. Total with Steam: {count_with_steam()}")
+
+
+def cmd_validate(args):
+    init_db()
+    stats = validate_steamdb(limit=args.limit, check_store=not args.local_only)
+    print(
+        f"Validation complete: {stats['invalidated_mismatch']} mismatched titles invalidated, "
+        f"{stats['invalidated_store']} removed/invalid Store AppIDs invalidated "
+        f"(checked {stats['checked_store']} on Steam Store)."
+    )
 
 
 def cmd_status(args):
@@ -306,6 +316,12 @@ def main():
     p_steamdb.add_argument("--purge", action="store_true",
                            help="Delete all existing Steam data before fetching")
 
+    p_validate = sub.add_parser("validate", help="Invalidate deleted or mismatched Steam AppIDs")
+    p_validate.add_argument("-n", "--limit", type=int, default=0,
+                            help="Max Store entries to re-check (0=all)")
+    p_validate.add_argument("--local-only", action="store_true",
+                            help="Only check title mismatches locally without calling Steam API")
+
     sub.add_parser("status", help="Show database stats and sync state")
 
     p_search = sub.add_parser("search", help="Search games by name")
@@ -352,6 +368,7 @@ def main():
         "megalist": cmd_megalist,
         "freetp": cmd_freetp,
         "steamdb": cmd_steamdb,
+        "validate": cmd_validate,
         "status": cmd_status,
         "search": cmd_search,
         "export": cmd_export,

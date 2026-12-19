@@ -3,11 +3,14 @@ import time
 import random
 import logging
 import sqlite3
+import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from typing import Optional
 
 import httpx
+from bs4 import BeautifulSoup
 
 import config
 
@@ -65,10 +68,67 @@ def _close_session():
         _session = None
 
 
+_STOPWORDS = {
+    "the", "a", "an", "of", "and", "in", "to", "for", "with", "on", "at",
+    "edition", "game", "deluxe", "ultimate", "complete", "goty", "definitive",
+    "remastered", "hd", "vr", "demo", "playtest", "rukovodstvo",
+}
+
+
+def _clean_game_title(title: str) -> str:
+    clean = re.sub(r"\s*\(.*?\)", "", title)
+    clean = re.sub(r"\s*(онлайн|по сети|Online Fix|Online|Fix|Rukovodstvo).*", "", clean, flags=re.I)
+    return clean.strip()
+
+
+def _normalize_title(title: str) -> str:
+    s = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    s = _clean_game_title(s)
+    s = re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    return s
+
+
+def _titles_match(game_title: str, steam_name: str) -> bool:
+    """Verify that a Steam store title reasonably matches the scraped game title."""
+    n1 = _normalize_title(game_title)
+    n2 = _normalize_title(steam_name)
+    if not n1 or not n2:
+        return False
+
+    c1 = n1.replace(" ", "")
+    c2 = n2.replace(" ", "")
+    if c1 == c2:
+        return True
+    if len(c1) >= 6 and (c1 in c2 or c2 in c1):
+        return True
+
+    # Acronym check (e.g. "hl2" -> "Half-Life 2", "tf2" -> "Team Fortress 2")
+    words2 = n2.split()
+    if 2 <= len(c1) <= 6 and len(words2) >= 2:
+        initials = "".join(w[0] if not w.isdigit() else w for w in words2)
+        if c1 == initials:
+            return True
+
+    if SequenceMatcher(None, c1, c2).ratio() >= 0.65:
+        return True
+
+    t1 = {w for w in n1.split() if w not in _STOPWORDS and len(w) > 1}
+    t2 = {w for w in n2.split() if w not in _STOPWORDS and len(w) > 1}
+    if not t1 or not t2:
+        t1 = set(n1.split())
+        t2 = set(n2.split())
+
+    overlap = t1 & t2
+    if not overlap:
+        return False
+
+    min_len = min(len(t1), len(t2))
+    return len(overlap) / min_len >= 0.5
+
+
 def _search_steam_appid(game_title: str) -> Optional[int]:
     """Search Steam store. Returns appid or None. Raises RateLimitedError on persistent 429."""
-    clean_title = re.sub(r"\s*\(.*?\)", "", game_title)
-    clean_title = re.sub(r"\s*(онлайн|по сети|Online|Online Fix|Fix).*", "", clean_title, flags=re.I).strip()
+    clean_title = _clean_game_title(game_title)
     if not clean_title:
         return None
 
@@ -92,17 +152,22 @@ def _search_steam_appid(game_title: str) -> Optional[int]:
             if resp.status_code != 200:
                 logger.debug("Search failed for '%s': %d", clean_title, resp.status_code)
                 return None
-            html = resp.text
 
-            match = re.search(r'data-ds-appid="(\d+)"', html)
-            if match:
-                return int(match.group(1))
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for row in soup.select("a.search_result_row[data-ds-appid]"):
+                raw_appid = (row.get("data-ds-appid") or "").strip()
+                if "," in raw_appid or not raw_appid.isdigit():
+                    continue
+                title_el = row.select_one("span.title")
+                if not title_el:
+                    continue
+                result_title = title_el.get_text(strip=True)
+                if _titles_match(clean_title, result_title):
+                    return int(raw_appid)
+                logger.debug("Rejected Steam search candidate '%s' (appid=%s) for '%s'",
+                             result_title, raw_appid, clean_title)
 
-            matches = re.findall(r'/app/(\d+)/[^"]+', html)
-            if matches:
-                return int(matches[0])
-
-            logger.debug("No appid found for '%s'", clean_title)
+            logger.debug("No matching appid found for '%s'", clean_title)
             return None
         except (httpx.RequestError, httpx.TimeoutException) as e:
             logger.debug("Search error for '%s' (attempt %d): %s", clean_title, attempt, e)
@@ -113,23 +178,31 @@ def _search_steam_appid(game_title: str) -> Optional[int]:
     raise RateLimitedError(f"Steam search 429 persisted for '{clean_title}'")
 
 
-def get_store_details(appid: int) -> Optional[dict]:
+def check_store_details(appid: int) -> tuple[str, Optional[dict]]:
+    """Fetch store details and return (status, details).
+
+    status is one of: 'ok', 'not_found' (removed/invalid on Steam Store), or 'error'.
+    """
     params = {"appids": appid}
     try:
         client = _get_session()
         resp = client.get(config.STEAM_APP_DETAILS, params=params)
+        if resp.status_code == 429:
+            raise RateLimitedError(f"Store API 429 for appid {appid}")
         resp.raise_for_status()
         data = resp.json()
+    except RateLimitedError:
+        raise
     except Exception as e:
         logger.warning("Store API error for appid %d: %s", appid, e)
-        return None
+        return ("error", None)
 
     if not data or str(appid) not in data:
-        return None
+        return ("error", None)
 
     app_data = data[str(appid)]
     if not app_data.get("success"):
-        return None
+        return ("not_found", None)
 
     details = app_data.get("data", {})
     result = {
@@ -172,7 +245,12 @@ def get_store_details(appid: int) -> Optional[dict]:
     if re.search(r"\bco[- ]?op\b", desc, re.I):
         result["is_coop"] = True
 
-    return result
+    return ("ok", result)
+
+
+def get_store_details(appid: int) -> Optional[dict]:
+    _, details = check_store_details(appid)
+    return details
 
 
 def get_store_reviews(appid: int) -> dict:
@@ -238,7 +316,12 @@ def get_steamspy_data(appid: int) -> Optional[dict]:
             t in tag_names for t in ("co-op", "online co-op", "lan co-op", "local co-op")
         )
 
-    return result
+    return ("ok", result)
+
+
+def get_store_details(appid: int) -> Optional[dict]:
+    _, details = check_store_details(appid)
+    return details
 
 
 def lookup_game(game_id: int, game_title: str) -> Optional[dict]:
@@ -270,11 +353,20 @@ def lookup_game(game_id: int, game_title: str) -> Optional[dict]:
         "is_coop": False,
     }
 
-    details = get_store_details(appid)
-    if details:
-        for k, v in details.items():
-            if v is not None:
-                result[k] = v
+    status, details = check_store_details(appid)
+    if status != "ok" or not details:
+        logger.info("Steam appid=%d invalid/unavailable on store (status=%s) for '%s'",
+                    appid, status, game_title)
+        return None
+
+    if details.get("steam_name") and not _titles_match(game_title, details["steam_name"]):
+        logger.info("Steam name mismatch: '%s' vs '%s' (appid=%d)",
+                    game_title, details["steam_name"], appid)
+        return None
+
+    for k, v in details.items():
+        if v is not None:
+            result[k] = v
 
     reviews = get_store_reviews(appid)
     if reviews:
@@ -297,7 +389,12 @@ def lookup_game(game_id: int, game_title: str) -> Optional[dict]:
         result["review_count"],
         result["players_estimate"],
     )
-    return result
+    return ("ok", result)
+
+
+def get_store_details(appid: int) -> Optional[dict]:
+    _, details = check_store_details(appid)
+    return details
 
 
 def sync_steamdb(limit: int = 0, refresh: bool = False, purge: bool = False) -> int:
@@ -414,3 +511,89 @@ def sync_steamdb(limit: int = 0, refresh: bool = False, purge: bool = False) -> 
     set_state("last_steamdb_at", datetime.now(timezone.utc).isoformat())
     logger.info("SteamDB sync complete. Enriched %d/%d", enriched, len(games))
     return enriched
+
+
+def validate_steamdb(limit: int = 0, check_store: bool = True) -> dict:
+    """Invalidate saved Steam AppIDs that no longer exist on the Store or mismatch the game title."""
+    from database import upsert_steam_info, get_connection
+
+    db_conn = get_connection()
+    rows = db_conn.execute(
+        """
+        SELECT g.id, g.title, s.steam_appid, s.steam_name, s.fetched_at
+        FROM games g
+        INNER JOIN steam_info s ON g.id = s.game_id
+        WHERE s.steam_appid > 0
+        ORDER BY s.fetched_at ASC
+        """
+    ).fetchall()
+
+    invalidated_mismatch = 0
+    invalidated_store = 0
+    checked_store = 0
+    remaining = []
+
+    for row in rows:
+        gid = row["id"]
+        title = row["title"]
+        sname = row["steam_name"] or ""
+        if not sname or not _titles_match(title, sname):
+            logger.info("Invalidating mismatched Steam entry: '%s' != '%s' (appid=%d)",
+                        title, sname, row["steam_appid"])
+            upsert_steam_info({**NOT_ON_STEAM, "game_id": gid}, conn=db_conn)
+            invalidated_mismatch += 1
+        else:
+            remaining.append(row)
+
+    db_conn.commit()
+
+    if check_store:
+        targets = remaining[:limit] if limit and limit > 0 else remaining
+        backoff = 10
+        i = 0
+        while i < len(targets):
+            row = targets[i]
+            gid = row["id"]
+            appid = row["steam_appid"]
+            try:
+                status, details = check_store_details(appid)
+            except RateLimitedError:
+                logger.warning("Rate limited during validation! Pausing %ds...", backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                _close_session()
+                continue
+
+            backoff = 10
+            i += 1
+            checked_store += 1
+
+            if status == "not_found":
+                logger.info("Invalidating deleted/unavailable Steam appid=%d ('%s')",
+                            appid, row["title"])
+                upsert_steam_info({**NOT_ON_STEAM, "game_id": gid}, conn=db_conn)
+                invalidated_store += 1
+            elif status == "ok" and details:
+                if details.get("steam_name") and not _titles_match(row["title"], details["steam_name"]):
+                    logger.info("Invalidating changed Steam appid=%d ('%s' != '%s')",
+                                appid, row["title"], details["steam_name"])
+                    upsert_steam_info({**NOT_ON_STEAM, "game_id": gid}, conn=db_conn)
+                    invalidated_store += 1
+                else:
+                    # Touch fetched_at so next incremental run checks older entries
+                    db_conn.execute(
+                        "UPDATE steam_info SET fetched_at = ? WHERE game_id = ?",
+                        (datetime.now(timezone.utc).isoformat(), gid),
+                    )
+
+            db_conn.commit()
+            delay = config.STEAMDB_DELAY + random.uniform(0, config.STEAMDB_JITTER)
+            time.sleep(delay)
+
+    db_conn.close()
+    _close_session()
+    return {
+        "invalidated_mismatch": invalidated_mismatch,
+        "invalidated_store": invalidated_store,
+        "checked_store": checked_store,
+    }
